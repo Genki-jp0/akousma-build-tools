@@ -52,6 +52,8 @@
   same run ("links zlib, whose library was renamed (z.dll -> libz.dll)"); akousma is then built from scratch. Not for what
   a package installs any other way (openssl, icu4c, sqlite, lame, the MinGW-W64 fftw3), and not for a build older than
   this record (2026-11).
+  One case from before it is handled: the z.dll, z.lib and zs.lib that zlib 1.3.2 or older left in a prefix. If something
+  in the prefix still imports z.dll, the packages that link zlib are rebuilt as above; if nothing does, the files just go.
 
   Dependency versions (-Deps, default auto): a build of an Akousma release uses that release's lock, versions\<release>.txt
   (tag 1.0.0 or v1.0.0, or the commit the lock records), so rebuilding 1.0.0 later builds the same dependency versions. Any
@@ -6374,6 +6376,17 @@ function Test-LibraryRenamed([string]$name) {
   # plan has taken it in. Returns whether the plan has to be made again now. Not with -NoChangeDetection: such a plan has
   # no dependents in it, so the stamp keeps the rename for a run without it.
   $stamp = Read-PackageStamp $name -quiet
+  # patched: migration. zlib 1.4 built over zlib 1.3.2 from a stamp without a record shows no rename, but the old files are
+  # there (Get-ZlibLeftovers answers now that zlib's build is up to date): the plan is made again, and its migration part
+  # rebuilds what links zlib in this run.
+  if ($name -eq 'zlib' -and -not $no_change_detection -and -not ($stamp -and $stamp['renamed'])) {
+    $left = @()
+    try { $left = @(Get-ZlibLeftovers) } catch { $left = @() }
+    if ($left.Count -gt 0) {
+      Write-Host "zlib: files of zlib 1.3.2 or older are in the prefix ($(@($left | ForEach-Object { Split-Path $_ -Leaf }) -join ', ')): the build plan is made again." -ForegroundColor Yellow
+      return $true
+    }
+  }
   if (-not $stamp -or -not $stamp['renamed']) { return $false }
   if ($no_change_detection) {
     Write-Host "${name}: its library was renamed ($($stamp['renamed'])). -NoChangeDetection: the packages that link it are not rebuilt by this run; a run without it rebuilds them. Its old files stay until then." -ForegroundColor Yellow
@@ -6578,6 +6591,30 @@ function Remove-ObsoleteLibraries {
   catch {
     Write-Warning "Library files of earlier builds were not removed: $($_.Exception.Message)"
   }
+}
+
+# --- patched: migration, the files of zlib 1.3.2 and older ---
+function Get-ZlibLeftovers {
+  # zlib 1.4 installs its MSVC library as libz (bin/libz.dll, lib/libz.lib, lib/libzs.lib). Up to 1.3.2 it was z: z.dll,
+  # z.lib and zs.lib (debug: zd.dll, zd.lib, zsd.lib, and the z.lib the recipe copied from zd.lib until upstream 278be92).
+  # A prefix that had zlib 1.3.2 or older before the library files were recorded (Get-LibraryRecord) still has those
+  # files, and no stamp says so. This returns the ones that are there, as paths in the prefix, but only when the prefix's
+  # zlib is the libz one for certain: this run's zlib is 1.4 or later, its build is up to date, bin/libz.dll and
+  # lib/libz.lib are there, and zlib's stamp doesn't list one of the old names as installed by its last build. Else nothing;
+  # and not what the stamp's "obsolete" list has already, where Initialize-BuildQueue puts them, or its "kept" list.
+  # Can go once no prefix from before 2026-11 is in use.
+  $version = "$zlib_version" -as [version]
+  if (-not $version -or $version -lt [version]"1.4") { return @() }
+  $stamp = Read-PackageStamp 'zlib' -quiet
+  if (-not $stamp -or $stamp.fingerprint -ne (Get-PackageFingerprint -name 'zlib').Hash) { return @() }
+  if (-not (Test-Path -LiteralPath "$($script:prefix_path)/bin/libz${lib_postfix}.dll" -PathType Leaf)) { return @() }
+  if (-not (Test-Path -LiteralPath "$($script:prefix_path)/lib/libz${lib_postfix}.lib" -PathType Leaf)) { return @() }
+  $old = @("bin/z${lib_postfix}.dll", "lib/z${lib_postfix}.lib", "lib/zs${lib_postfix}.lib") + @(if ($lib_postfix) { "lib/z.lib" })
+  $libs = Get-StampList $stamp 'libs'
+  $listed = Get-StampList $stamp 'obsolete'
+  $kept = Get-StampList $stamp 'kept'
+  if (@($old | Where-Object { $libs -contains $_ }).Count -gt 0) { return @() }
+  return @($old | Where-Object { $listed -notcontains $_ -and $kept -notcontains $_ -and (Test-Path -LiteralPath "$($script:prefix_path)/$_" -PathType Leaf) })
 }
 
 function Get-ShortSourceId([string]$key, [string]$value) {
@@ -6903,6 +6940,48 @@ function Initialize-BuildQueue {
       if ($stamp -and $stamp['renamed']) { $renamed[$name] = [string]$stamp['renamed'] }
     }
   }
+  # --- patched: migration, the files of zlib 1.3.2 and older (Get-ZlibLeftovers) ---
+  # What imports the old DLL decides. Something does: this is the rename the stamps could not show, and the packages that
+  # link zlib are rebuilt, all of them (which file is whose is not known for builds from before the record). Nothing does:
+  # they have been rebuilt since, and nothing is rebuilt. Either way the old files then are zlib's obsolete files (below,
+  # once the plan's pending stamps are written) and go as those do: the .lib files at once, the DLL when nothing imports it.
+  $zlib_left = @()
+  try {
+    $zlib_left = @(Get-ZlibLeftovers)
+    if ($zlib_left.Count -gt 0) {
+      $zlib_dll = "z${lib_postfix}.dll"
+      $zlib_text = "$(@($zlib_left | ForEach-Object { Split-Path $_ -Leaf }) -join ', ') left from zlib 1.3.2 or older (zlib $zlib_version installs libz${lib_postfix}.dll)"
+      $list_note = if ($list) { " (-List: nothing is changed.)" } else { "" }
+      $importers = @(); $unknown = @()
+      if ($zlib_left -contains "bin/$zlib_dll") {
+        $scan = Find-DllImporters @($zlib_dll) -all   # every importer, for the line below
+        $importers = @($scan.Others[$zlib_dll]); $unknown = @($scan.Unknown)
+      }
+      if ($importers.Count -gt 0 -and $no_change_detection) {
+        Write-Host "zlib: $zlib_text, and $($importers.Count) program(s) / DLL(s) still import $zlib_dll ($(Format-NameList $importers 20)). -NoChangeDetection: nothing is rebuilt for that and the files stay; a run without it rebuilds the packages that link zlib and removes them." -ForegroundColor Yellow
+        $zlib_left = @()
+      }
+      elseif ($importers.Count -gt 0) {
+        Write-Host "zlib: $zlib_text, and $($importers.Count) program(s) / DLL(s) still import $zlib_dll ($(Format-NameList $importers 20)): every package that links zlib is rebuilt and the old files removed.$list_note" -ForegroundColor Yellow
+        $renamed['zlib'] = "$zlib_dll -> libz${lib_postfix}.dll"
+      }
+      elseif ($unknown.Count -gt 0) {
+        Write-Host "zlib: $zlib_text. They stay: it is not certain that nothing imports $zlib_dll (the imports of $(Format-NameList $unknown 3) could not be listed)." -ForegroundColor Yellow
+        $zlib_left = @()
+      }
+      elseif ($zlib_left -contains "bin/$zlib_dll") {
+        Write-Host "zlib: $zlib_text, and nothing imports ${zlib_dll}: the old files are removed, nothing is rebuilt for it.$list_note" -ForegroundColor Yellow
+      }
+      else {
+        Write-Host "zlib: ${zlib_text}: the old files are removed.$list_note" -ForegroundColor Yellow
+      }
+    }
+  }
+  catch {
+    Write-Warning "zlib: the check for files of zlib 1.3.2 or older did not work, they stay if there are any: $($_.Exception.Message)"
+    $zlib_left = @()
+    $renamed.Remove('zlib')
+  }
   $plan = Get-BuildPlan -markers $package_markers -graph (Get-PackageDependencies) -only $only -skip $skip -force $force `
                         -no_change_detection:$no_change_detection -rebuild_dependents:$rebuild_dependents -renamed $renamed
   # What this run's last plan queued and the queue didn't start has a pending stamp from that plan: show its reason again.
@@ -6928,6 +7007,15 @@ function Initialize-BuildQueue {
   foreach ($name in @($renamed.Keys)) {
     $stamp = Read-PackageStamp $name -quiet
     if ($stamp -and $stamp['renamed']) { $stamp.Remove('renamed'); Write-PackageStamp $name $stamp }
+  }
+  # patched: migration (above). From here on the old zlib files are in zlib's stamp, as its obsolete files.
+  if ($zlib_left.Count -gt 0) {
+    $stamp = Read-PackageStamp 'zlib' -quiet
+    if ($stamp -and $stamp.fingerprint -ne "unreadable") {
+      $listed = Get-StampList $stamp 'obsolete'
+      $stamp['obsolete'] = [string[]]@(@($listed) + @($zlib_left | Where-Object { $listed -notcontains $_ }) | Where-Object { $_ })
+      Write-PackageStamp 'zlib' $stamp
+    }
   }
   Remove-ObsoleteLibraries
   # An old .lib that is still there would be linked again by what is built now (CMake takes z.lib before libz.lib), the old

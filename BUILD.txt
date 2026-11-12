@@ -358,6 +358,12 @@ commit changed 1a2b3c4 -> 5d6e7f8").
   installs any other way (openssl, icu4c, sqlite, lame, the MinGW-W64 fftw3) is not recorded, so a rename there needs
   -RebuildDependents as before. And a build made before 2026-11 has no such list: a package gets one with its next
   build, so the first rename that can be seen is in the build after that.
+  One case from before is handled, from what is in the prefix: z.dll, z.lib and zs.lib left by zlib 1.3.2 or older
+  next to zlib 1.4's libz files. If a program or DLL in the prefix still imports z.dll, every package that links zlib
+  is rebuilt as above (which file belongs to which package is not known for these builds), and the installer then has
+  libz.dll only. If nothing imports z.dll (they have all been rebuilt already), the three files are removed and
+  nothing is rebuilt. -List says which it is, names the files that import z.dll, and changes nothing. With
+  -NoChangeDetection the first case is left alone.
 - If a build fails, the packages that didn't finish are rebuilt on the next run.
 Options:
   -List                  show what would be rebuilt and why, build nothing
