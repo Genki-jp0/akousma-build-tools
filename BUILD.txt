@@ -332,14 +332,40 @@ commit changed 1a2b3c4 -> 5d6e7f8").
 - Dependencies whose stamp changed are rebuilt from a clean copy. A header-only one (utfcpp, sparsehash, boost) also
   rebuilds what includes it. After any rebuild akousma is relinked and AkousmaSetup re-created. The dependency
   recipes are the same as before the merge, so your existing dependency builds stay valid.
+- A library that gets another name. The stamp of a package built with CMake or Meson also lists the library files its
+  build installed: the DLLs in <PrefixPath>\bin and the .lib files in <PrefixPath>\lib, read from the list the build
+  system writes (install_manifest.txt, meson-logs\install-log.txt). A rebuild only adds files to the prefix, so when a
+  new version names its library differently (zlib 1.4 installs libz.dll, libz.lib and libzs.lib; 1.3.2 installed z.dll,
+  z.lib and zs.lib), the old files used to stay: what was not rebuilt kept loading the old DLL, a rebuilt package could
+  link the old .lib again, and AkousmaSetup shipped both DLLs. Now, when a package's build no longer installs a DLL
+  its previous build installed:
+  - the packages that link the library are rebuilt in the same run, before akousma is linked and AkousmaSetup made.
+    The run makes its plan a second time for that, and the plan says "links zlib, whose library was renamed (z.dll ->
+    libz.dll)". akousma is then built from scratch (its build folder has the old names), also when that only happens
+    in a later run. Packages left out with -Only / -Skip are marked for the next run, as for any other rebuild;
+  - the files that build no longer installs are removed: the old .lib files when that second plan is made, before
+    any of those packages is built, the old DLL once no program or DLL in the prefix imports it any more (while
+    packages wait for a build the run says who still does). While an old .lib could not be removed, the run stops
+    before it builds anything and names the file: a package built now could link it again;
+  - an old DLL that is still imported when no package is waiting for a build any more stays for good. The run says
+    once which files import it: files an older version of some package left behind (delete them), or a package that
+    links the library without being listed for it (rebuild it with -ForceRebuild); then delete the DLL by hand. It is
+    not looked for again in later runs. (If the imports of some file can't be listed, the DLL stays and the next run
+    looks again.)
+  Only files the previous build of the same package recorded are removed, never one that a package's last build
+  installed. A build that only stops installing .lib files changes nothing: they stay. With -NoChangeDetection a
+  rename rebuilds nothing and removes nothing; the next run without it does both. Not covered: what a package
+  installs any other way (openssl, icu4c, sqlite, lame, the MinGW-W64 fftw3) is not recorded, so a rename there needs
+  -RebuildDependents as before. And a build made before 2026-11 has no such list: a package gets one with its next
+  build, so the first rename that can be seen is in the build after that.
 - If a build fails, the packages that didn't finish are rebuilt on the next run.
 Options:
   -List                  show what would be rebuilt and why, build nothing
   -ForceRebuild a,b      rebuild these anyway (e.g. -ForceRebuild gst-plugins-good; akousma = full rebuild)
   -Clean                 Akousma from scratch (the same as -ForceRebuild akousma)
   -IncrementalLink       Release: link akousma.exe incrementally (development only, see above)
-  -NoChangeDetection     only build what has no output
-  -RebuildDependents     also rebuild packages that link a rebuilt one (e.g. after a DLL rename)
+  -NoChangeDetection     only build what has no output (a library rename is then left for a run without it)
+  -RebuildDependents     also rebuild packages that link a rebuilt one (a DLL rename does that by itself, see above)
 A new dependency version is a new download URL (or, for ffmpeg, which is built from git, the version itself), so the
 package is rebuilt. (The first run with the ffmpeg version in its stamp rebuilds ffmpeg once.)
 

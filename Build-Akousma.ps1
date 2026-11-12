@@ -45,6 +45,13 @@
   Change detection: every package's build is stamped with what went into it (version / git commit, patch hashes, build
   recipe). A run skips what is up to date, rebuilds what changed (dependencies from a clean copy, Akousma incrementally) and
   prints the decision for every package before it builds. See -ForceRebuild, -NoChangeDetection, -RebuildDependents.
+  A library that gets another name: the stamp of a package built with CMake or Meson also lists the library files its build
+  installed (the DLLs in <PrefixPath>\bin, the .lib files in <PrefixPath>\lib). When its next build installs the library
+  under another name (zlib 1.4: libz.dll, was z.dll), the previous build's files are removed (a .lib before anything else
+  is built, a DLL once nothing in the prefix imports it any more) and the packages that link the library are rebuilt in the
+  same run ("links zlib, whose library was renamed (z.dll -> libz.dll)"); akousma is then built from scratch. Not for what
+  a package installs any other way (openssl, icu4c, sqlite, lame, the MinGW-W64 fftw3), and not for a build older than
+  this record (2026-11).
 
   Dependency versions (-Deps, default auto): a build of an Akousma release uses that release's lock, versions\<release>.txt
   (tag 1.0.0 or v1.0.0, or the commit the lock records), so rebuilding 1.0.0 later builds the same dependency versions. Any
@@ -121,10 +128,14 @@
                               exe gets bigger (padding, no unreferenced-code removal), so don't ship an AkousmaSetup made with
                               it. Debug builds link incrementally anyway (CMake's default). Akousma uses no /LTCG.
 .PARAMETER NoChangeDetection  Build what has no output and skip everything else, whatever changed (akousma is still rebuilt
-                              when its build tree is not at -AkousmaRef). Stamps are still written after builds.
-.PARAMETER RebuildDependents  When a package is rebuilt because it changed, also rebuild the packages that link it directly
-                              (e.g. after a version bump that renames a DLL). Without it, only dependents of header-only
-                              packages are rebuilt; akousma is relinked and AkousmaSetup re-created after any rebuild either way.
+                              when its build tree is not at -AkousmaRef). Stamps are still written after builds. A library
+                              that gets another name in such a run rebuilds nothing and its old files stay; the stamp
+                              keeps it for a run without.
+.PARAMETER RebuildDependents  When a package is rebuilt because it changed, also rebuild the packages that link it directly.
+                              Without it, only dependents of header-only packages and of a package whose DLL got another
+                              name (see the description) are rebuilt; a rename in a package built without CMake or Meson
+                              (e.g. icu4c) is not seen, so pass it then. akousma is relinked and AkousmaSetup re-created
+                              after any rebuild either way.
 .PARAMETER VersionOverrides   e.g. -VersionOverrides @{ qt_version = '6.11.2' }
 .PARAMETER GitRefs            e.g. -GitRefs @{ 'gst-plugins-rs' = '0.15.3' }. glib-networking is pinned automatically to the
                               commit this repository's patches\glib-networking.patch applies to; an entry here wins.
@@ -3089,6 +3100,7 @@ function CMakeBuild {
     if ($LASTEXITCODE -ne 0) {
       throw "CMake install failed"
     }
+    Add-InstalledLibraries "install_manifest.txt"   # patched: the library files this build installed (Get-LibraryRecord)
   }
   finally {
     Pop-Location
@@ -3166,6 +3178,7 @@ function MesonBuild {
       if ($LASTEXITCODE -ne 0) {
         throw "Ninja install failed"
       }
+      Add-InstalledLibraries "meson-logs/install-log.txt"   # patched: the library files this build installed (Get-LibraryRecord)
     }
     finally {
       Pop-Location
@@ -5752,9 +5765,14 @@ function Invoke-ParallelQueue {
   #    (the serial tail: qtbase -> qttools -> akousma ...) gets every core.
   #  - Never fewer than jobs/4 cores are offered to a new package, so a package that is busy in a
   #    serial phase (configure, extract, link) cannot keep the next ready one waiting.
+  #  - patched: when a package finishes whose library was renamed (Get-LibraryRecord), no new package is
+  #    started. The running ones finish, and the function returns with $script:smb_replan set: the
+  #    caller makes the build plan again, which then has the packages that link the renamed library
+  #    and what was not started here.
   [CmdletBinding()]
   param([Parameter(Mandatory=$true)][string[]]$queue)
 
+  $script:smb_replan = $false
   $pwsh = (Get-Process -Id $PID).Path
   $logs = if ($log_dir) { $log_dir } else { Join-Path $build_path "logs" }
   New-Item -ItemType Directory -Path $logs -Force | Out-Null
@@ -5808,7 +5826,7 @@ function Invoke-ParallelQueue {
   $clock = [Diagnostics.Stopwatch]::StartNew()
 
   while ($remaining.Count -gt 0 -or $running.Count -gt 0) {
-    if ($failed.Count -eq 0 -and $running.Count -lt $parallel_packages -and $remaining.Count -gt 0) {
+    if ($failed.Count -eq 0 -and -not $script:smb_replan -and $running.Count -lt $parallel_packages -and $remaining.Count -gt 0) {
       $ready = @($remaining | Where-Object {
           $cand = $_
           @($deps[$cand] | Where-Object { -not $done.Contains($_) }).Count -eq 0
@@ -5821,6 +5839,9 @@ function Invoke-ParallelQueue {
       foreach ($c in $batch) { $sum_w += $weight[$c] }
 
       foreach ($c in $batch) {
+        # patched: before the installer is staged (everything else in the queue is done by now, nothing is running), an
+        # earlier build's DLL that nothing imports any more goes. Here, so that what it says is on the console.
+        if ($c -eq "akousma-setup") { Remove-ObsoleteLibraries }
         $avail = [Math]::Max($jobs - $allocated, [int][Math]::Ceiling($jobs / 4))
         # Heavy packages (weight >= 5: qtbase, ffmpeg, gst-plugins-rs/bad, icu4c, akousma) keep their core
         # count until they exit, so they never start with less than half the machine. Light packages spend most
@@ -5858,7 +5879,7 @@ function Invoke-ParallelQueue {
     # Stall check right after a scheduling pass: if nothing is running and nothing could be started,
     # the remaining packages can never become ready. (Checking after a package finishes, before the
     # next pass, wrongly flagged a stall when the last running package was the one they waited on.)
-    if ($failed.Count -eq 0 -and $running.Count -eq 0 -and $remaining.Count -gt 0) {
+    if ($failed.Count -eq 0 -and -not $script:smb_replan -and $running.Count -eq 0 -and $remaining.Count -gt 0) {
       throw "Scheduler stalled; unresolved: $($remaining -join ', ')"
     }
     Start-Sleep -Milliseconds 700
@@ -5870,7 +5891,9 @@ function Invoke-ParallelQueue {
       $elapsed = $clock.Elapsed - $r.Started
       if ($r.Process.ExitCode -eq 0) {
         [void]$done.Add($c)
+        [void]$script:smb_built.Add($c)
         Write-Host ("[{0:mm\:ss}] finished {1} ({2:mm\:ss})" -f $clock.Elapsed, $c, $elapsed) -ForegroundColor Green
+        if (Test-LibraryRenamed $c) { $script:smb_replan = $true }   # patched: no new package is started, see above
       }
       else {
         $failed.Add($c)
@@ -5880,12 +5903,16 @@ function Invoke-ParallelQueue {
       $running.Remove($c)
     }
 
-    if ($failed.Count -gt 0 -and $running.Count -eq 0) { break }
+    if (($failed.Count -gt 0 -or $script:smb_replan) -and $running.Count -eq 0) { break }
   }
 
   if ($prefetch) { Remove-Job $prefetch -Force -ErrorAction SilentlyContinue }
   if ($failed.Count -gt 0) {
     throw "Failed: $($failed -join ', '). Not started: $($remaining -join ', '). Logs in $logs"
+  }
+  if ($script:smb_replan) {
+    Write-Host ("Parallel build stopped after {0:hh\:mm\:ss} for a new build plan. Not started yet: {1}" -f $clock.Elapsed, $(if ($remaining.Count -gt 0) { $remaining -join ', ' } else { "(nothing)" })) -ForegroundColor Cyan
+    return
   }
   Write-Host ("Parallel build finished in {0:hh\:mm\:ss}" -f $clock.Elapsed) -ForegroundColor Green
 }
@@ -5902,6 +5929,8 @@ function Invoke-ParallelQueue {
 # A package is skipped when its output marker exists and its stamp matches. Otherwise it is rebuilt: dependencies in a clean copy
 # (fresh extract / copy, new build folder), akousma incrementally (source reset to the commit, or a local checkout as it is, then the
 # existing CMake build folder is reused, so only what really changed is recompiled). See Get-BuildPlan for the rules.
+# The stamp of a package built with CMake or Meson also lists the library files the build installed ("libs", and "obsolete" /
+# "renamed" while there is something to do about them): see Get-LibraryRecord. They are not part of the fingerprint.
 
 $smb_script_file = $PSCommandPath
 $smb_stamp_dir = "$build_path/.stamps"
@@ -5918,6 +5947,23 @@ if ($env:SMB_CLEAN_PACKAGES) { foreach ($p in $env:SMB_CLEAN_PACKAGES -split ';'
 $script:smb_cleaned_dirs = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $script:smb_patched_components = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $script:smb_recipes = $null
+# --- patched: the library files a package installs, and a library that gets another name (see Get-LibraryRecord) ---
+# The files that count, as paths in the prefix: the DLLs directly in bin and the .lib files directly in lib (bin/libz.dll).
+$script:smb_library_pattern = '^(bin/[^/\\]+\.dll|lib/[^/\\]+\.lib)$'
+# Those the package being built has installed so far, the number of install lists they were read from, and when its build started.
+$script:smb_installed_libs = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$script:smb_install_lists = 0
+$script:smb_component_started = [DateTime]::UtcNow
+# The packages this run has built, the queue of its last build plan, whether the plan has to be made again (a rename),
+# how many plans the run has made, how many packages it had built at the last one, how many plans in a row followed no
+# package built for the first time, and the packages the last plan marked for a later run.
+$script:smb_built = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$script:smb_requeued = @()
+$script:smb_replan = $false
+$script:smb_plans = 0
+$script:smb_plan_built = 0
+$script:smb_idle_plans = 0
+$script:smb_marked = @()
 
 function Get-PackageMarkers {
   # The file each package installs; it is (re)built when this is missing. Same checks as upstream's queue, in queue order.
@@ -6152,11 +6198,12 @@ function Get-PackageFingerprint {
 
 function Get-StampPath([string]$name) { return "$smb_stamp_dir/$name.json" }
 
-function Read-PackageStamp([string]$name) {
+function Read-PackageStamp([string]$name, [switch]$quiet) {
+  # -quiet: no warning for an unreadable stamp (the build plan has given it already)
   $path = Get-StampPath $name
   if (-not (Test-Path -LiteralPath $path)) { return $null }
   try { return (Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable) }
-  catch { Write-Warning "Unreadable stamp $path; treating $name as changed."; return @{ fingerprint = "unreadable" } }
+  catch { if (-not $quiet) { Write-Warning "Unreadable stamp $path; treating $name as changed." }; return @{ fingerprint = "unreadable" } }
 }
 
 function Write-PackageStamp([string]$name, [System.Collections.IDictionary]$data) {
@@ -6171,7 +6218,13 @@ function Complete-PackageStamp([string]$name, [string]$state = "built") {
   # After a successful build (or when adopting existing output). Computed again here, so a git package records the commit the
   # build actually used (an unpinned clone may have been pulled).
   $fp = Get-PackageFingerprint -name $name
-  Write-PackageStamp $name ([ordered]@{ package = $name; fingerprint = $fp.Hash; state = $state; time = (Get-Date).ToString("s"); toolchain = [string]$env:VCToolsVersion; parts = $fp.Parts })
+  $data = [ordered]@{ package = $name; fingerprint = $fp.Hash; state = $state; time = (Get-Date).ToString("s"); toolchain = [string]$env:VCToolsVersion; parts = $fp.Parts }
+  # patched: the library files this build installed, and what follows when they are not the previous build's (Get-LibraryRecord)
+  $record = Get-LibraryRecord $name $state
+  foreach ($k in @($record.Keys)) { $data[$k] = $record[$k] }
+  Write-PackageStamp $name $data
+  # Nothing is removed here: this can be a child process of the parallel build, and it reads and writes no stamp but its
+  # own. The process that runs the queue removes the old files when it makes the next plan (Remove-ObsoleteLibraries).
 }
 
 function Set-PackageStampPending([string]$name, [string]$reason) {
@@ -6180,7 +6233,351 @@ function Set-PackageStampPending([string]$name, [string]$reason) {
   $old = Read-PackageStamp $name
   $parts = if ($old -and $old.parts) { $old.parts } else { $null }
   $toolchain = if ($old -and $old.toolchain) { [string]$old.toolchain } else { "" }
-  Write-PackageStamp $name ([ordered]@{ package = $name; fingerprint = "pending"; state = "pending"; reason = $reason; time = (Get-Date).ToString("s"); toolchain = $toolchain; parts = $parts })
+  $data = [ordered]@{ package = $name; fingerprint = "pending"; state = "pending"; reason = $reason; time = (Get-Date).ToString("s"); toolchain = $toolchain; parts = $parts }
+  # patched: the record of the library files stays too: the next build is compared with it (Get-LibraryRecord)
+  foreach ($k in 'libs', 'obsolete', 'renamed', 'kept') { if ($old -and $old.Contains($k)) { $data[$k] = $old[$k] } }
+  Write-PackageStamp $name $data
+}
+
+# --- patched: library files and renames ---
+# A new version of a package can install its library under another name: zlib 1.4 installs bin/libz.dll, lib/libz.lib and
+# lib/libzs.lib where zlib 1.3.2 installed z.dll, z.lib and zs.lib. A rebuild only adds files to the prefix, so the old ones
+# stay next to the new ones: the packages that link the library keep importing the old DLL until they are rebuilt, a rebuilt
+# one may find the old .lib first (CMake's FindZLIB tries z.lib before libz.lib) and link the old DLL again, and the
+# installer ships both DLLs. So:
+#  - Each build's stamp lists the library files the build installed ("libs"): the DLLs directly in the prefix's bin and the
+#    .lib files directly in its lib. They are read from the list of installed files the build system writes in the package's
+#    own build folder (CMake: install_manifest.txt, Meson: meson-logs/install-log.txt; Add-InstalledLibraries, called by
+#    CMakeBuild and MesonBuild), not from a listing of the prefix before and after: several packages install at the same time.
+#  - When a package is built again and no longer installs a DLL its previous build installed, the library has another name
+#    for the packages that link it ("renamed" in its stamp, e.g. "z.dll -> libz.dll"): the build plan rebuilds its direct
+#    dependents (Get-BuildPlan) in the same run (Invoke-ParallelQueue, Initialize-BuildQueue), without -RebuildDependents.
+#  - The files that build no longer installs are obsolete then ("obsolete" in its stamp) and are removed
+#    (Remove-ObsoleteLibraries) by the process that runs the queue, when it makes the plan with those dependents: a .lib
+#    then, before any of them is built, a DLL once nothing imports it any more. A DLL that is still imported when no
+#    package is waiting for a build any more stays for good ("kept" in the stamp), with one line that says what imports
+#    it. A build that only drops .lib files changes nothing: the DLL has its name, the files stay.
+# Not covered: what a recipe installs any other way (nmake, MSBuild, cl, its own Copy-Item: openssl, icu4c, sqlite, lame,
+# the MinGW-W64 fftw3, ...) is not recorded, so it is never removed, and a rename there is not seen (-RebuildDependents, as
+# before). A stamp from before 2026-11 has no "libs": the record starts with the package's next build, and the first rename
+# it can show is in the build after that one.
+
+function Add-InstalledLibraries([string]$list_file) {
+  # After CMake's or Meson's install, in the build folder: adds the library files in the build system's list of installed
+  # files to those of the package being built. A list that can't be read is not an error: the package's library files are
+  # then not recorded, and nothing of it is removed.
+  if (-not $script:smb_component) { return }
+  try {
+    $root = $script:prefix_path.Replace('\', '/').TrimEnd('/') + '/'
+    foreach ($line in @(Get-Content -LiteralPath $list_file -ErrorAction Stop)) {
+      # Meson writes "# Preserving old file <path>" for a file it left as it was (meson install --only-changed): installed too.
+      $file = ("$line" -replace '^# Preserving old file ', '').Trim().Replace('\', '/')
+      if (-not $file.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { continue }
+      $rel = $file.Substring($root.Length)
+      if ($rel -match $script:smb_library_pattern) { [void]$script:smb_installed_libs.Add($rel) }
+    }
+    $script:smb_install_lists++
+  }
+  catch {
+    $script:smb_install_lists = -1000   # not even a part of the list is used
+    Write-Warning "$($script:smb_component): the list of installed files ($list_file) could not be read, so its library files are not recorded: $($_.Exception.Message)"
+  }
+}
+
+function Get-StampList($stamp, [string]$key) {
+  # A list in a stamp ("libs", "obsolete") as strings; $null when the stamp doesn't have it. The list is returned as one
+  # object (an empty one stays a list): assign it to a variable, don't wrap the call in @().
+  if (-not $stamp -or -not $stamp.Contains($key)) { return $null }
+  return ,[string[]]@($stamp[$key] | Where-Object { $_ } | ForEach-Object { [string]$_ })
+}
+
+function Get-LibraryRecord([string]$name, [string]$state) {
+  # For Complete-PackageStamp: the stamp entries about the package's library files (see above), from the list of the build
+  # that just finished and the previous stamp. Only for a package this process built through CMakeBuild / MesonBuild; any
+  # other keeps what its stamp had. Careful on purpose, a file is only called obsolete when
+  #  - the previous build of this same package recorded it and this build's list doesn't have it,
+  #  - this build did install library files (an empty list where the previous one had files is not believed),
+  #  - the file is older than this build: one that was written since the build started is the build's, however it got
+  #    there (a recipe's own Copy-Item is not in the list), and
+  #  - a DLL is among the files this build no longer installs: without that nothing links another name.
+  # If something goes wrong here the stamp keeps the entries it had; the build does not fail for it.
+  $record = [ordered]@{}
+  $old = $null
+  try {
+    $old = Read-PackageStamp $name -quiet
+    $old_libs = Get-StampList $old 'libs'
+    # "kept": the old DLLs Remove-ObsoleteLibraries gave up on. After a build of the package they are looked at again.
+    $obsolete = [System.Collections.Generic.List[string]]::new()
+    foreach ($key in 'obsolete', 'kept') {
+      $entries = Get-StampList $old $key
+      foreach ($f in $entries) { if ($obsolete -notcontains $f) { $obsolete.Add($f) } }
+    }
+    $renamed = if ($old -and $old['renamed']) { [string]$old['renamed'] } else { "" }
+    if ($state -eq 'built' -and $name -eq $script:smb_component -and $script:smb_install_lists -gt 0) {
+      $new_libs = [string[]]@($script:smb_installed_libs | Where-Object { Test-Path -LiteralPath "$($script:prefix_path)/$_" -PathType Leaf } | Sort-Object)
+      if ($new_libs.Count -eq 0 -and $old_libs) {
+        Write-Host "${name}: no library file in this build's list of installed files, where the previous build had $($old_libs.Count). Its record is kept as it was and nothing is removed." -ForegroundColor Yellow
+        $new_libs = $old_libs
+      }
+      elseif ($null -ne $old_libs) {
+        $gone = [System.Collections.Generic.List[string]]::new()
+        $gone_dlls = [System.Collections.Generic.List[string]]::new()
+        foreach ($f in $old_libs) {
+          if ($new_libs -contains $f) { continue }
+          $path = "$($script:prefix_path)/$f"
+          if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $item = Get-Item -LiteralPath $path
+            if ($item.LastWriteTimeUtc -ge $script:smb_component_started -or $item.CreationTimeUtc -ge $script:smb_component_started) {
+              Write-Host "${name}: $f is not in this build's list of installed files, but it was written during this build: kept." -ForegroundColor Yellow
+              continue
+            }
+            $gone.Add($f)
+          }
+          if ($f -like 'bin/*') { $gone_dlls.Add((Split-Path $f -Leaf)) }
+        }
+        if ($gone_dlls.Count -gt 0) {
+          foreach ($f in $gone) { if ($obsolete -notcontains $f) { $obsolete.Add($f) } }
+          # Build tools (pkgconf, yasm) are never a reason to rebuild dependents.
+          if ($smb_tool_packages -notcontains $name) {
+            $new_dlls = @($new_libs | Where-Object { $_ -like 'bin/*' -and $old_libs -notcontains $_ } | ForEach-Object { Split-Path $_ -Leaf })
+            $renamed = "$(Format-NameList @($gone_dlls) 3) -> $(if ($new_dlls.Count -gt 0) { Format-NameList $new_dlls 3 } else { 'none' })"
+            Write-Host "${name}: its library was renamed ($renamed)." -ForegroundColor Yellow
+          }
+        }
+        elseif ($gone.Count -gt 0) {
+          # Only .lib files: every DLL has its name, so nothing has to be rebuilt, and a build folder that has the old
+          # path (akousma's) keeps working. They stay where they are, as before these files were recorded.
+          Write-Host "${name}: no longer installed, left in place because no DLL has another name: $(Format-NameList @($gone) 8)" -ForegroundColor Yellow
+        }
+      }
+      $record['libs'] = $new_libs
+      foreach ($f in @($obsolete)) { if ($new_libs -contains $f) { [void]$obsolete.Remove($f) } }
+      Write-Host "${name}: library files of this build: $(if ($new_libs.Count -gt 0) { Format-NameList $new_libs 8 } else { '(none)' })" -ForegroundColor DarkCyan
+    }
+    elseif ($null -ne $old_libs) {
+      # No list of this build (not built here, or its list could not be read): the record stays, so its files stay protected.
+      $record['libs'] = $old_libs
+    }
+    if ($obsolete.Count -gt 0) { $record['obsolete'] = [string[]]@($obsolete) }
+    if ($renamed) { $record['renamed'] = $renamed }
+  }
+  catch {
+    Write-Warning "${name}: its library files are not recorded: $($_.Exception.Message)"
+    $record = [ordered]@{}
+    foreach ($k in 'libs', 'obsolete', 'renamed', 'kept') { if ($old -and $old.Contains($k)) { $record[$k] = $old[$k] } }
+  }
+  return $record
+}
+
+function Test-LibraryRenamed([string]$name) {
+  # For the process that runs the queue, after a package's build: was its library renamed? Its stamp says so until a build
+  # plan has taken it in. Returns whether the plan has to be made again now. Not with -NoChangeDetection: such a plan has
+  # no dependents in it, so the stamp keeps the rename for a run without it.
+  $stamp = Read-PackageStamp $name -quiet
+  if (-not $stamp -or -not $stamp['renamed']) { return $false }
+  if ($no_change_detection) {
+    Write-Host "${name}: its library was renamed ($($stamp['renamed'])). -NoChangeDetection: the packages that link it are not rebuilt by this run; a run without it rebuilds them. Its old files stay until then." -ForegroundColor Yellow
+    return $false
+  }
+  Write-Host "${name}: its library was renamed ($($stamp['renamed'])). The packages that link it are rebuilt: the build plan is made again." -ForegroundColor Yellow
+  return $true
+}
+
+function Find-DllImporters([string[]]$dlls, [switch]$all) {
+  # Which programs and DLLs in the prefix, and akousma.exe in its build folder, import the DLLs named in $dlls (file names)?
+  # The imports are listed the way CopyDLLDependencies.ps1 lists them for the installer: with peldd, else dumpbin.
+  # $dlls are DLLs directly in the prefix's bin. Per DLL: Others = files that import it and are not one of $dlls themselves
+  # (the search stops when every DLL has three, so three means "at least three"; -all: every file is looked at), Among =
+  # the names in $dlls that import it. A file of the same name in another folder is one of the others. Unknown: files
+  # whose imports could not be listed, or that there is no peldd and no dumpbin; with any of those nothing is certain.
+  $result = @{ Others = @{}; Among = @{}; Unknown = [System.Collections.Generic.List[string]]::new() }
+  foreach ($d in $dlls) {
+    $result.Others[$d] = [System.Collections.Generic.List[string]]::new()
+    $result.Among[$d] = [System.Collections.Generic.List[string]]::new()
+  }
+  $have_peldd = [bool](Get-Command peldd -ErrorAction SilentlyContinue)
+  $have_dumpbin = [bool](Get-Command dumpbin -ErrorAction SilentlyContinue)
+  if (-not $have_peldd -and -not $have_dumpbin) { $result.Unknown.Add("any file (neither peldd nor dumpbin found)"); return $result }
+  $files = @(Get-ChildItem -LiteralPath $script:prefix_path -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.dll', '.exe' })
+  $bin = if (Test-Path -LiteralPath "$($script:prefix_path)/bin" -PathType Container) { (Get-Item -LiteralPath "$($script:prefix_path)/bin").FullName.TrimEnd('\', '/') } else { "" }
+  $akousma_exe = "$($script:build_path)/akousma/build/akousma.exe"
+  if (Test-Path -LiteralPath $akousma_exe -PathType Leaf) { $files += @(Get-Item -LiteralPath $akousma_exe) }
+  foreach ($f in $files) {
+    # A tool that fails for a file (exit code, or an error PowerShell makes of its stderr output) leaves it to the other one.
+    $imports = $null
+    if ($have_peldd) {
+      try { $imports = @(& peldd $f.FullName 2>$null); if ($LASTEXITCODE -ne 0) { $imports = $null } } catch { $imports = $null }
+    }
+    if ($null -eq $imports -and $have_dumpbin) {
+      try { $imports = @(& dumpbin /DEPENDENTS $f.FullName 2>$null); if ($LASTEXITCODE -ne 0) { $imports = $null } } catch { $imports = $null }
+    }
+    if ($null -eq $imports) { $result.Unknown.Add($f.Name); continue }
+    # the file names only, should a tool print a path
+    $names = @($imports | ForEach-Object { "$_".Trim() -replace '^.*[\\/]', '' })
+    $among = $bin -and $dlls -contains $f.Name -and [string]::Equals("$($f.DirectoryName)".TrimEnd('\', '/'), $bin, [StringComparison]::OrdinalIgnoreCase)
+    $waiting = $false
+    foreach ($d in $dlls) {
+      if ($names -contains $d) {
+        if ($among) { $result.Among[$d].Add($f.Name) } else { $result.Others[$d].Add($f.Name) }
+      }
+      if ($result.Others[$d].Count -lt 3) { $waiting = $true }
+    }
+    if (-not $waiting -and -not $all) { break }
+  }
+  $global:LASTEXITCODE = 0
+  return $result
+}
+
+function Get-ObsoleteLibraries {
+  # The files in the stamps' "obsolete" lists that are in the prefix, as paths in the prefix. Not those of a package
+  # whose rename no plan has taken in yet: they are left where they are until then (Remove-ObsoleteLibraries).
+  foreach ($n in @((Get-PackageMarkers).Keys)) {
+    $stamp = Read-PackageStamp $n -quiet
+    if ($stamp -and $stamp['renamed']) { continue }
+    $entries = Get-StampList $stamp 'obsolete'
+    foreach ($f in $entries) {
+      if ($f -match $script:smb_library_pattern -and (Test-Path -LiteralPath "$($script:prefix_path)/$f" -PathType Leaf)) { $f }
+    }
+  }
+}
+
+function Remove-ObsoleteLibraries {
+  # Removes the files in the stamps' "obsolete" lists: library files of earlier builds that the package's last build no
+  # longer installs (Get-LibraryRecord). Only the process that runs the queue calls this, when no package is being built:
+  # when it makes a plan, and before AkousmaSetup is made. A file is removed only when nothing can need it:
+  #  - only a DLL directly in the prefix's bin or a .lib directly in its lib, and never one that the last build of any
+  #    package installed (the stamps' "libs");
+  #  - not while the package's rename is still in its stamp (no plan has taken it in: a run with -NoChangeDetection):
+  #    nothing was rebuilt for it yet, and its old files stay as they are until a plan rebuilds what links it;
+  #  - a .lib then at once: only builds read it, and the next one has to find the library under its new name. That is
+  #    when the plan with the packages that link the library is made, before any of them is built;
+  #  - a DLL once no program or DLL in the prefix imports it (Find-DllImporters). Obsolete DLLs that import each other go
+  #    together. Until then it stays in the list, and this says who imports it.
+  #  - a DLL that is still imported when nothing can change that any more will not get free by itself: it goes from
+  #    "obsolete" to "kept" in the stamp, with one line that names what imports it, and is not searched for again (until
+  #    the package is built again), so that such a file doesn't cost a search of the prefix in every run. Nothing can
+  #    change when no package waits for a build (no pending stamp but akousma-setup's, which installs nothing into the
+  #    prefix; akousma's counts: akousma.exe imports the libraries), no rename waits for a plan, the imports of every file
+  #    could be listed, and the DLL is imported by a file that is not an obsolete DLL itself.
+  # A file that stays "obsolete" is tried the next time; one that can't be deleted is a warning here, never an error
+  # (Initialize-BuildQueue stops before it builds anything while an old .lib is still there).
+  try {
+    $stamps = @{}
+    $installed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @((Get-PackageMarkers).Keys)) {
+      $stamp = Read-PackageStamp $n -quiet
+      if (-not $stamp) { continue }
+      # An unreadable stamp: what that package installed is not known, so nothing is removed this time.
+      if ($stamp.fingerprint -eq "unreadable") {
+        Write-Host "The stamp of $n can't be read ($(Get-StampPath $n)), so what its build installed is not known: no library file of an earlier build is removed this time." -ForegroundColor Yellow
+        return
+      }
+      $stamps[$n] = $stamp
+      $libs = Get-StampList $stamp 'libs'
+      foreach ($f in $libs) { [void]$installed.Add($f) }
+    }
+    $lists = [ordered]@{}
+    foreach ($n in @($stamps.Keys | Sort-Object)) {
+      if ($stamps[$n]['renamed']) { continue }
+      $entries = Get-StampList $stamps[$n] 'obsolete'
+      # the .lib files first: their lines come before the one about a DLL that stays
+      if ($entries) { $lists[$n] = [string[]]@(@($entries | Where-Object { $_ -notlike 'bin/*' }) + @($entries | Where-Object { $_ -like 'bin/*' })) }
+    }
+    if ($lists.Count -eq 0) { return }
+
+    # Can anything still change what imports an old DLL? (see above)
+    $waiting = @($stamps.Keys | Where-Object { ($_ -ne 'akousma-setup' -and $stamps[$_].fingerprint -eq 'pending') -or $stamps[$_]['renamed'] } | Sort-Object)
+    $final = $waiting.Count -eq 0
+
+    # The DLLs among them: which are still imported?
+    $dlls = [System.Collections.Generic.List[string]]::new()
+    foreach ($n in @($lists.Keys)) {
+      foreach ($f in $lists[$n]) {
+        if ($f -like 'bin/*' -and $f -match $script:smb_library_pattern -and -not $installed.Contains($f) -and
+            (Test-Path -LiteralPath "$($script:prefix_path)/$f" -PathType Leaf) -and $dlls -notcontains (Split-Path $f -Leaf)) {
+          $dlls.Add((Split-Path $f -Leaf))
+        }
+      }
+    }
+    $needed = @{}   # DLL -> why it stays
+    $direct = @{}   # the DLLs a file imports that is not an obsolete DLL itself, when that is certain
+    $then = "It is removed once nothing imports it."
+    if ($dlls.Count -gt 0) {
+      # While packages wait, three importers each are enough to know. Else every file is looked at: the DLL goes, or it
+      # stays for good and the line names all that import it.
+      $scan = Find-DllImporters @($dlls) -all:$final
+      if ($scan.Unknown.Count -gt 0) {
+        foreach ($d in $dlls) { $needed[$d] = "the imports of $(Format-NameList @($scan.Unknown) 3) could not be listed, so it is not certain that nothing imports it" }
+        $then = "The next run looks again."
+      }
+      else {
+        foreach ($d in $dlls) {
+          if ($scan.Others[$d].Count -gt 0) {
+            $needed[$d] = "still imported by $(Format-NameList @($scan.Others[$d]) 12)$(if (-not $final -and $scan.Others[$d].Count -ge 3) { ' and maybe more' })"
+            $direct[$d] = $true
+          }
+        }
+        do {
+          $changed = $false
+          foreach ($d in $dlls) {
+            if ($needed.ContainsKey($d)) { continue }
+            $by = @($scan.Among[$d] | Where-Object { $needed.ContainsKey($_) })
+            if ($by.Count -gt 0) { $needed[$d] = "imported by $(Format-NameList $by 4), which can't be removed yet"; $changed = $true }
+          }
+        } while ($changed)
+      }
+    }
+
+    foreach ($n in @($lists.Keys)) {
+      $keep = [System.Collections.Generic.List[string]]::new()
+      $kept = [System.Collections.Generic.List[string]]::new()
+      foreach ($f in $lists[$n]) {
+        $path = "$($script:prefix_path)/$f"
+        if ($f -notmatch $script:smb_library_pattern -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        # "Installed" is what the stamps say: a package without a record (openssl, icu4c, ...) can't speak up here, and a
+        # pending stamp still has its previous build's list.
+        if ($installed.Contains($f)) {
+          Write-Host "${n}: $path is not removed: a package's last build installed it." -ForegroundColor DarkYellow
+          continue
+        }
+        if ($f -like 'bin/*') {
+          $leaf = Split-Path $f -Leaf
+          if ($needed.ContainsKey($leaf)) {
+            if ($final -and $direct.ContainsKey($leaf)) {
+              Write-Host "${n}: $path (an earlier build's, no longer installed) stays: $($needed[$leaf]). No package that links $n is waiting for a rebuild, so this does not change by itself: such a file is left from an older version of a package (delete it), or is of a package that links $n without being listed for it (rebuild that one with -ForceRebuild). Then delete $path as well. It is not looked at again until $n is built again." -ForegroundColor Yellow
+              $kept.Add($f)
+            }
+            else {
+              Write-Host "${n}: $path (an earlier build's, no longer installed) stays for now: $($needed[$leaf]). $then" -ForegroundColor Yellow
+              $keep.Add($f)
+            }
+            continue
+          }
+        }
+        try {
+          Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+          Write-Host "${n}: removed $path (an earlier build's; the last build of $n no longer installs it)" -ForegroundColor DarkYellow
+        }
+        catch {
+          Write-Warning "${n}: could not remove $path, an earlier build's file: $($_.Exception.Message). The next run tries again."
+          $keep.Add($f)
+        }
+      }
+      if ($keep.Count -ne $lists[$n].Count) {
+        $stamp = $stamps[$n]
+        if ($keep.Count -gt 0) { $stamp['obsolete'] = [string[]]@($keep) } else { $stamp.Remove('obsolete') }
+        if ($kept.Count -gt 0) {
+          $old_kept = Get-StampList $stamp 'kept'
+          foreach ($f in $old_kept) { if ($kept -notcontains $f) { $kept.Add($f) } }
+          $stamp['kept'] = [string[]]@($kept)
+        }
+        Write-PackageStamp $n $stamp
+      }
+    }
+  }
+  catch {
+    Write-Warning "Library files of earlier builds were not removed: $($_.Exception.Message)"
+  }
 }
 
 function Get-ShortSourceId([string]$key, [string]$value) {
@@ -6287,6 +6684,8 @@ function Get-BuildPlan {
   #  - A rebuild of a header-only package rebuilds its direct dependents (all direct dependents with -rebuild_dependents);
   #    any rebuild relinks akousma (incremental) and re-creates AkousmaSetup.
   #  - Dependents a rebuild needs but that -only / -skip leave out get a pending stamp, so the next run rebuilds them.
+  #  - patched: -renamed has the packages whose library was renamed by their last build (Get-LibraryRecord), with the
+  #    old and new DLL names: their direct dependents are rebuilt, with or without -rebuild_dependents.
   param(
     [System.Collections.IDictionary]$markers,
     [hashtable]$graph,
@@ -6294,7 +6693,8 @@ function Get-BuildPlan {
     [string[]]$skip = @(),
     [string[]]$force = @(),
     [switch]$no_change_detection,
-    [switch]$rebuild_dependents
+    [switch]$rebuild_dependents,
+    [hashtable]$renamed = @{}
   )
   # 'a,b' in one argument (pwsh -File, or a quoted list) counts as two names.
   $split = { param($names) @($names | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
@@ -6322,6 +6722,7 @@ function Get-BuildPlan {
     $fp = Get-PackageFingerprint -name $name -sync
     $e.Fp = $fp
     $stamp = Read-PackageStamp $name
+    $follow_on = $false
     if ($forced) {
       $e.Action = 'rebuild'; $e.Clean = $true; $e.Reasons.Add('forced (-ForceRebuild)')
     }
@@ -6343,6 +6744,13 @@ function Get-BuildPlan {
     elseif ($stamp.fingerprint -ne $fp.Hash) {
       $e.Action = 'rebuild'; $e.Clean = ($name -ne 'akousma')
       foreach ($r in (Get-FingerprintChanges $stamp $fp)) { $e.Reasons.Add($r) }
+      # patched: a pending stamp whose only reason is another package's rebuild ("links x ...", "uses x ...": an earlier
+      # plan of this run, or a run that did not finish) is not a change of its own. Without this, -rebuild_dependents
+      # would go on to the dependents of the dependents when a plan is made a second time.
+      $follow_on = $stamp.fingerprint -eq 'pending' -and $e.Reasons.Count -eq 1 -and
+                   $e.Reasons[0] -match '^(previous build did not finish \()?(links|uses) '
+      # patched: akousma was to be built from scratch after a rename (below) and that build did not happen yet.
+      if ($name -eq 'akousma' -and "$($stamp.reason)" -like '*a library was renamed*') { $e.Clean = $true }
     }
     else { $e.Reasons.Add('up to date') }
     # Akousma is built incrementally, so its build folder must come from the same compiler: a new MSVC toolset (a Visual
@@ -6353,9 +6761,24 @@ function Get-BuildPlan {
       $e.Action = 'rebuild'; $e.Clean = $true
       $e.Reasons.Add("MSVC toolset changed $($stamp.toolchain) -> $($env:VCToolsVersion) (clean rebuild)")
     }
-    $e.Own = $e.Action -in 'build', 'rebuild'
+    $e.Own = $e.Action -in 'build', 'rebuild' -and -not $follow_on
   }
   if ($no_change_detection) { return $plan }
+
+  # Dependents of packages whose library was renamed: what they link imports a DLL the package no longer installs. The
+  # package's last build made the rename, so it doesn't matter whether it is rebuilt in this run. A dependent that is
+  # left out and has no output (gst-plugins-rs on x86 and arm64) has nothing that links the old name.
+  foreach ($p in @($renamed.Keys | Sort-Object)) {
+    foreach ($d in @($plan.Keys)) {
+      if ($d -in 'akousma', 'akousma-setup') { continue }   # below
+      if (-not $graph.ContainsKey($d) -or @($graph[$d]) -notcontains $p) { continue }
+      $de = $plan[$d]
+      if ($de.Action -in 'build', 'rebuild') { continue }
+      $why = "links $p, whose library was renamed ($($renamed[$p]))"
+      if ($de.Action -eq 'excluded') { if (-not $de.Pending -and (Test-Path $markers[$d])) { $de.Pending = $why }; continue }
+      $de.Action = 'rebuild'; $de.Clean = $true; $de.Reasons.Clear(); $de.Reasons.Add($why)
+    }
+  }
 
   # Dependents of rebuilt packages.
   do {
@@ -6383,6 +6806,18 @@ function Get-BuildPlan {
     $why = "dependencies rebuilt: $(Format-NameList $rebuilt) (relink)"
     if ($se.Action -in 'skip', 'adopt') { $se.Action = 'rebuild'; $se.Reasons.Clear(); $se.Reasons.Add($why) }
     elseif ($se.Action -eq 'excluded' -and -not $se.Pending) { $se.Pending = $why }
+  }
+  # akousma's build folder has the file names of the libraries it links in its CMake cache (those found with pkg-config:
+  # glib, GStreamer, ...), and the old .lib is removed, so after a rename akousma starts again. The reason comes first:
+  # it is what the pending stamp keeps, so the build is from scratch too when it only happens in a later run.
+  if ($renamed.Count -gt 0 -and $plan.Contains('akousma')) {
+    $se = $plan['akousma']
+    $why = "a library was renamed (clean rebuild)"
+    if ($se.Action -in 'build', 'rebuild') {
+      $se.Clean = $true
+      if (@($se.Reasons | Where-Object { $_ -like '*a library was renamed*' }).Count -eq 0) { $se.Reasons.Insert(0, $why) }
+    }
+    elseif ($se.Action -eq 'excluded' -and (Test-Path $markers['akousma'])) { $se.Pending = $why }
   }
   if ($plan.Contains('akousma-setup')) {
     $all_rebuilt = @($plan.Keys | Where-Object { $plan[$_].Action -in 'build', 'rebuild' -and $_ -ne 'akousma-setup' })
@@ -6420,11 +6855,92 @@ function Save-PlanStamps($plan) {
     if ($e.Action -eq 'adopt') { Complete-PackageStamp -name $name -state "adopted" }
     elseif ($e.Action -in 'build', 'rebuild') {
       # A rebuild that only follows from other packages has no change of its own to show next time: keep the reason.
-      $why = if ($e.Fp -and $e.Reasons.Count -gt 0 -and ($e.Reasons[0] -like 'dependencies rebuilt:*' -or $e.Reasons[0] -like 'packages rebuilt:*' -or $e.Reasons[0] -like 'uses *' -or $e.Reasons[0] -like 'links *')) { " ($($e.Reasons[0]))" } else { "" }
+      # One that was kept before ("previous build did not finish (...)", a run that stopped) stays as it is, however many
+      # runs stop: Get-BuildPlan reads from it that the rebuild only follows another, and that akousma starts from scratch.
+      if ($e.Fp -and $e.Reasons.Count -gt 0 -and $e.Reasons[0] -match '^previous build did not finish \(.+\)$') { Set-PackageStampPending $name $e.Reasons[0]; continue }
+      $why = if ($e.Fp -and $e.Reasons.Count -gt 0 -and ($e.Reasons[0] -like 'dependencies rebuilt:*' -or $e.Reasons[0] -like 'packages rebuilt:*' -or $e.Reasons[0] -like 'uses *' -or $e.Reasons[0] -like 'links *' -or $e.Reasons[0] -like 'a library was renamed*')) { " ($($e.Reasons[0]))" } else { "" }
       Set-PackageStampPending $name "previous build did not finish$why"
     }
-    elseif ($e.Action -eq 'excluded' -and $e.Pending) { Set-PackageStampPending $name $e.Pending }
+    elseif ($e.Action -eq 'excluded' -and $e.Pending) {
+      # akousma, left out again: "from scratch after a rename" is not replaced by a lesser reason before that build happened.
+      $reason = $e.Pending
+      if ($name -eq 'akousma' -and $reason -notlike '*a library was renamed*') {
+        $old = Read-PackageStamp $name -quiet
+        if ($old -and $old.fingerprint -eq 'pending' -and "$($old.reason)" -like '*a library was renamed*') { $reason = [string]$old.reason }
+      }
+      Set-PackageStampPending $name $reason
+    }
   }
+}
+
+function Initialize-BuildQueue {
+  # The build plan and what follows from it, in the process that runs the queue: prints the plan, sets $build_queue, writes
+  # the pending stamps and the list of clean rebuilds (with -List: prints the plan and the queue, and that is all). At the
+  # start of a run, and again when a package's library was renamed while the queue ran (Get-LibraryRecord): that plan has
+  # the packages that link the library, and what was not started.
+  # A rename leads to one more plan, and a rebuilt dependent can rename a library of its own (a new Qt in a serial build:
+  # one plan per package). Each of those plans follows a package the run built for the first time. A plan that does not
+  # means a package was built twice: three of them in a row is building in circles, and the run stops.
+  $script:smb_plans++
+  if ($script:smb_plans -gt 1 -and $script:smb_built.Count -le $script:smb_plan_built) { $script:smb_idle_plans++ } else { $script:smb_idle_plans = 0 }
+  $script:smb_plan_built = $script:smb_built.Count
+  if ($script:smb_idle_plans -ge 3) {
+    throw "The build plan was made again three times in a row after a package this run had built before ($($script:smb_plans - 1) plans so far): libraries seem to be renamed back and forth. That should not happen, so the run stops here. Nothing is lost: the packages still to build are marked, and running the script again goes on from here. Please report it with this log."
+  }
+  $force = $force_rebuild
+  if ($script:smb_built.Count -gt 0) {
+    # Not this run's first plan: what the run has built already is not forced a second time.
+    $force = @($force_rebuild | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($force -contains 'all') { $force = @($package_markers.Keys) }
+    $force = @($force | Where-Object { -not $script:smb_built.Contains($_) })
+  }
+  # The packages whose library was renamed by their last build: their stamps say so until a plan has taken it in.
+  # Not with -NoChangeDetection, whose plan has no dependents in it: the stamps keep it for a run without.
+  $renamed = @{}
+  if (-not $no_change_detection) {
+    foreach ($name in @($package_markers.Keys)) {
+      $stamp = Read-PackageStamp $name -quiet
+      if ($stamp -and $stamp['renamed']) { $renamed[$name] = [string]$stamp['renamed'] }
+    }
+  }
+  $plan = Get-BuildPlan -markers $package_markers -graph (Get-PackageDependencies) -only $only -skip $skip -force $force `
+                        -no_change_detection:$no_change_detection -rebuild_dependents:$rebuild_dependents -renamed $renamed
+  # What this run's last plan queued and the queue didn't start has a pending stamp from that plan: show its reason again.
+  foreach ($name in $script:smb_requeued) {
+    $e = $plan[$name]
+    if (-not $e -or $e.Action -notin 'build', 'rebuild' -or $e.Reasons.Count -eq 0) { continue }
+    if ($e.Reasons[0] -match '^previous build did not finish \((.+)\)$') { $e.Reasons[0] = $Matches[1] }
+    elseif ($e.Reasons[0] -eq 'previous build did not finish' -and $e.Reasons.Count -gt 1) { $e.Reasons.RemoveAt(0) }
+  }
+  Write-BuildPlan $plan -no_change_detection:$no_change_detection
+  $queue = @($plan.Keys | Where-Object { $plan[$_].Action -in 'build', 'rebuild' })
+  $clean_queue = @($queue | Where-Object { $plan[$_].Clean })
+  $script:build_queue = $queue
+  $script:smb_marked = @($plan.Keys | Where-Object { $plan[$_].Action -eq 'excluded' -and $plan[$_].Pending })
+  if ($list) {
+    # -List: the plan and the queue, nothing else. No stamp is written and no file removed; the caller ends the run.
+    Write-Host "Build queue: $(if ($queue.Count) { $queue -join ', ' } else { '(nothing)' })" -ForegroundColor Cyan
+    return
+  }
+  if ($cross_build -and $queue.Count -gt 0) { Assert-CrossHostTools $queue }
+  Save-PlanStamps $plan
+  # The dependents of the renamed libraries are queued or have a pending stamp now, so the stamps need not say it any more.
+  foreach ($name in @($renamed.Keys)) {
+    $stamp = Read-PackageStamp $name -quiet
+    if ($stamp -and $stamp['renamed']) { $stamp.Remove('renamed'); Write-PackageStamp $name $stamp }
+  }
+  Remove-ObsoleteLibraries
+  # An old .lib that is still there would be linked again by what is built now (CMake takes z.lib before libz.lib), the old
+  # DLL would be imported again, and the rebuild would be for nothing. So nothing is built until it is gone. The plan's
+  # pending stamps are written: the next run goes on from here and tries again.
+  $stale = @(Get-ObsoleteLibraries | Where-Object { $_ -like 'lib/*' } | ForEach-Object { "$($script:prefix_path)/$_" })
+  if ($queue.Count -gt 0 -and $stale.Count -gt 0) {
+    throw "A library file of an earlier build could not be removed: $($stale -join ', ') (the lines above say why). What is built now could link it instead of the new one, so nothing is built. Delete it by hand, or remove what stands in the way, and run again: the packages to rebuild are marked."
+  }
+  $script:smb_requeued = $queue
+  $script:smb_clean_packages.Clear()
+  foreach ($c in $clean_queue) { [void]$script:smb_clean_packages.Add($c) }
+  $env:SMB_CLEAN_PACKAGES = $clean_queue -join ';'   # for the parallel build's child processes
 }
 
 function Clear-ForCleanBuild([string]$path) {
@@ -6650,24 +7166,14 @@ try {
         }
       }
     }
-    $plan = Get-BuildPlan -markers $package_markers -graph (Get-PackageDependencies) -only $only -skip $skip -force $force_rebuild `
-                          -no_change_detection:$no_change_detection -rebuild_dependents:$rebuild_dependents
-    Write-BuildPlan $plan -no_change_detection:$no_change_detection
-    $build_queue = @($plan.Keys | Where-Object { $plan[$_].Action -in 'build', 'rebuild' })
-    $clean_queue = @($build_queue | Where-Object { $plan[$_].Clean })
-    if ($list) {
-      Write-Host "Build queue: $(if ($build_queue.Count) { $build_queue -join ', ' } else { '(nothing)' })" -ForegroundColor Cyan
-      exit 0
-    }
-    if ($cross_build -and $build_queue.Count -gt 0) { Assert-CrossHostTools $build_queue }
-    Save-PlanStamps $plan
-    $script:smb_clean_packages.Clear()
-    foreach ($c in $clean_queue) { [void]$script:smb_clean_packages.Add($c) }
-    $env:SMB_CLEAN_PACKAGES = $clean_queue -join ';'   # for the parallel build's child processes
+    Initialize-BuildQueue   # patched: the build plan, in a function because a run can need it twice. Sets $build_queue.
+    if ($list) { exit 0 }
   }
 
   if ($build_queue.Count -eq 0) {
-    Write-Host "Nothing to build: every package is up to date." -ForegroundColor Green
+    # patched: not "up to date" when the plan has marked packages that -Only / -Skip leave out
+    if ($script:smb_marked.Count -gt 0) { Write-Host "Nothing to build in this run. Left out and marked for the next run: $(Format-NameList $script:smb_marked 8)" -ForegroundColor Yellow }
+    else { Write-Host "Nothing to build: every package is up to date." -ForegroundColor Green }
     exit 0
   }
 
@@ -6676,6 +7182,15 @@ try {
 
   if ($parallel_packages -gt 1 -and $build_queue.Count -gt 1) {
     Invoke-ParallelQueue -queue $build_queue
+    # patched: a library was renamed (Get-LibraryRecord): the plan again, now with the packages that link it
+    while ($script:smb_replan -and $build_queue.Count -gt 0) {
+      Initialize-BuildQueue
+      if ($build_queue.Count -gt 0) {
+        Write-Host "Build queue: $($build_queue -join ', ')" -ForegroundColor Cyan
+        Write-Host ""
+        Invoke-ParallelQueue -queue $build_queue
+      }
+    }
     Write-Host "========================================" -ForegroundColor Green
     Write-Host "Build completed successfully!" -ForegroundColor Green
     Write-Host "========================================" -ForegroundColor Green
@@ -6683,13 +7198,23 @@ try {
   }
 
   # Build each component
-  foreach ($component in $build_queue) {
+  # patched: by index, because the queue is replaced when a library was renamed (at the end of the loop)
+  for ($build_index = 0; $build_index -lt $build_queue.Count; $build_index++) {
+    $component = $build_queue[$build_index]
     Write-Host "========================================" -ForegroundColor Magenta
     Write-Host "Building: $component" -ForegroundColor Magenta
     Write-Host "========================================" -ForegroundColor Magenta
 
     $script:smb_component = $component
     Clear-ComponentBuildDirs $component
+    # patched: the library files this package installs are recorded from here on (Get-LibraryRecord)
+    $script:smb_installed_libs.Clear()
+    $script:smb_install_lists = 0
+    $script:smb_component_started = [DateTime]::UtcNow
+    # patched: the installer stages every DLL the staged programs import, so an earlier build's DLL that nothing imports
+    # any more goes first (here, not in Build-AkousmaSetup: its text is part of akousma-setup's stamp). In the parallel
+    # build Invoke-ParallelQueue has done it before it started this process.
+    if ($component -eq "akousma-setup" -and -not $child_build) { Remove-ObsoleteLibraries }
 
     switch ($component) {
       "pkgconf" { Build-PkgConf }
@@ -6772,8 +7297,17 @@ try {
 
     Complete-PackageStamp -name $component   # patched: change detection stamp
     $script:smb_component = ""
+    [void]$script:smb_built.Add($component)
     Write-Host "Completed: $component" -ForegroundColor Green
     Write-Host ""
+    # patched: its library was renamed (Get-LibraryRecord): the plan again, now with the packages that link it. Not in a
+    # child process of the parallel build: there the process that runs the queue does it.
+    if (-not $child_build -and (Test-LibraryRenamed $component)) {
+      Initialize-BuildQueue
+      Write-Host "Build queue: $(if ($build_queue.Count -gt 0) { $build_queue -join ', ' } else { '(nothing)' })" -ForegroundColor Cyan
+      Write-Host ""
+      $build_index = -1
+    }
   }
 
   Write-Host "========================================" -ForegroundColor Green
