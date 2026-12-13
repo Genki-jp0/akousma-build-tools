@@ -86,11 +86,16 @@ function merge_prs() {
   local pr_branch
   local pr_title
   local pr_update
+  local pr_base
+  local pr_mergeable
+  local pr_merge_state
   local package
   local review_decision
   local status_check_rollup
   local status_check_ok
   local status_check_total
+  local status_check
+  local status_check_name
 
   # gh pr list only returns 30 pull requests by default.
   prs=$(gh pr list --limit 1000 --json number | jq '.[].number')
@@ -107,9 +112,12 @@ function merge_prs() {
     fi
     pr_head=$(echo "${pr_json}" | jq -r '.headRefOid')
     if [ "${pr_head}" = "" ] || [ "${pr_head}" = "null" ]; then
+      status "Skipping pull request ${pr}: could not get head commit."
       continue
     fi
-    if ! [ "$(echo "${pr_json}" | jq -r '.baseRefName')" = "master" ]; then
+    pr_base=$(echo "${pr_json}" | jq -r '.baseRefName')
+    if ! [ "${pr_base}" = "master" ]; then
+      status "Skipping pull request ${pr}: base branch is ${pr_base}, not master."
       continue
     fi
     # Only merge dependency updates, from dependabot or created by update_package.
@@ -131,19 +139,26 @@ function merge_prs() {
       done
     fi
     if ! [ "${pr_update}" = "1" ]; then
+      status "Skipping pull request ${pr}: not a dependency update (author ${pr_author}, branch ${pr_branch})."
       continue
     fi
     if ! [ "$(echo "${pr_json}" | jq '.isDraft')" = "false" ]; then
+      status "Skipping pull request ${pr}: draft."
       continue
     fi
-    if ! [ "$(echo "${pr_json}" | jq -r '.mergeable')" = "MERGEABLE" ]; then
+    pr_mergeable=$(echo "${pr_json}" | jq -r '.mergeable')
+    if ! [ "${pr_mergeable}" = "MERGEABLE" ]; then
+      status "Skipping pull request ${pr}: mergeable is ${pr_mergeable}."
       continue
     fi
-    if ! [ "$(echo "${pr_json}" | jq -r '.mergeStateStatus')" = "CLEAN" ]; then
+    pr_merge_state=$(echo "${pr_json}" | jq -r '.mergeStateStatus')
+    if ! [ "${pr_merge_state}" = "CLEAN" ]; then
+      status "Skipping pull request ${pr}: merge state is ${pr_merge_state}."
       continue
     fi
     review_decision=$(echo "${pr_json}" | jq -r '.reviewDecision')
     if [ ! "${review_decision}" = "" ] && [ ! "${review_decision}" = "APPROVED" ] ; then
+      status "Skipping pull request ${pr}: review decision is ${review_decision}."
       continue
     fi
     status_check_rollup="${pr_json}"
@@ -151,6 +166,7 @@ function merge_prs() {
     status_check_total=$(echo "${status_check_rollup}" | jq '.statusCheckRollup | length')
     # A new pull request can be clean before the checks are registered, so don't merge without any checks.
     if [ "${status_check_total}" = "" ] || [ "${status_check_total}" = "0" ]; then
+      status "Skipping pull request ${pr}: no status checks."
       continue
     fi
     for ((i = 0; i < status_check_total; i++)); do
@@ -158,10 +174,12 @@ function merge_prs() {
       status_check=$(echo "${status_check_rollup}" | jq -r ".statusCheckRollup[${i}] | if .__typename == \"StatusContext\" then .state elif .status == \"COMPLETED\" then .conclusion else .status end")
       if ! [ "${status_check}" = "SUCCESS" ] && ! [ "${status_check}" = "NEUTRAL" ] && ! [ "${status_check}" = "SKIPPED" ]; then
         status_check_ok=0
+        status_check_name=$(echo "${status_check_rollup}" | jq -r ".statusCheckRollup[${i}] | .name // .context")
         break
       fi
     done
     if ! [ "${status_check_ok}" = "1" ]; then
+      status "Skipping pull request ${pr}: status check ${status_check_name} is ${status_check}."
       continue
     fi
     status "Merging pull request ${pr}."
@@ -390,6 +408,9 @@ function update_package() {
     "chromaprint")
       package_version_latest=$(latest_github_release "acoustid" "chromaprint")
       ;;
+    "libcdio")
+      package_version_latest=$(latest_github_release "libcdio" "libcdio-C")
+      ;;
     "gstreamer")
       package_version_latest=$(curl ${curl_options} 'https://gstreamer.freedesktop.org/src/gstreamer' | sed -n "s,.*gstreamer-\([0-9]\.[0-9][02468]\.[0-9]*\)\.tar\.xz.*,\\1,p" | sort -V | tail -1)
       ;;
@@ -592,6 +613,7 @@ function package_downloads() {
     "utfcpp") echo "UTFCPP_SHA256SUM https://github.com/nemtrif/utfcpp/archive/refs/tags/v${v}/utfcpp-${v}.tar.gz" ;;
     "taglib") echo "TAGLIB_SHA256SUM https://taglib.org/releases/taglib-${v}.tar.gz" ;;
     "libbs2b") echo "LIBBS2B_SHA256SUM https://downloads.sourceforge.net/project/bs2b/libbs2b/${v}/libbs2b-${v}.tar.bz2" ;;
+    "libcdio") echo "LIBCDIO_SHA256SUM https://github.com/libcdio/libcdio-C/releases/download/${v}/libcdio-${v}.tar.bz2" ;;
     "libebur128") echo "LIBEBUR128_SHA256SUM https://github.com/jiixyj/libebur128/archive/refs/tags/v${v}/libebur128-${v}.tar.gz" ;;
     "chromaprint") echo "CHROMAPRINT_SHA256SUM https://github.com/acoustid/chromaprint/releases/download/v${v}/chromaprint-${v}.tar.gz" ;;
     "gstreamer")

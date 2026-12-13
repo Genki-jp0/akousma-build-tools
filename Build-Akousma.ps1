@@ -1959,7 +1959,7 @@ if ($arch -eq "x86" -or $arch -eq "win32" -or $arch -eq "i686") {
   $lib_machine="x86"
   $vs_platform="Win32"
   $libjpeg_turbo_simd="ON"
-  $lame_msvcver="X86"
+  $lame_target_arch="X86"
 }
 elseif ($arch -eq "x64" -or $arch -eq "x86_64" -or $arch -eq "amd64") {
   $arch="x86_64"
@@ -1974,7 +1974,7 @@ elseif ($arch -eq "x64" -or $arch -eq "x86_64" -or $arch -eq "amd64") {
   $lib_machine="x64"
   $vs_platform="x64"
   $libjpeg_turbo_simd="ON"
-  $lame_msvcver="X64"
+  $lame_target_arch="X64"
 }
 elseif ($arch -eq "arm64") {
   $arch="arm64"
@@ -1989,7 +1989,7 @@ elseif ($arch -eq "arm64") {
   $lib_machine="ARM64"
   $vs_platform="ARM64"
   $libjpeg_turbo_simd="OFF"
-  $lame_msvcver="ARM64"
+  $lame_target_arch="ARM64"
 }
 else {
   Write-Error "Unknown arch: $arch"
@@ -2254,7 +2254,11 @@ $cmd_checks = @(
 
 foreach ($cmd_check in $cmd_checks) {
   if (-not (Test-Command $cmd_check.Command)) {
-    foreach ($path in $cmd_check.Paths) {
+    $search_paths = @($cmd_check.Paths)
+    if ($cmd_check.Command -eq "meson" -and (Test-Command "python")) {
+      $search_paths += @(& python -c "import sysconfig; print(sysconfig.get_path('scripts')); print(sysconfig.get_path('scripts', 'nt_user'))" 2>$null)
+    }
+    foreach ($path in $search_paths) {
       if (Test-ExeInDir $path $cmd_check.Command) {
         $env:PATH = "$env:PATH;$path"
         break
@@ -2787,7 +2791,9 @@ function GetPackageUrls {
       "$packages_server/libebur128-$libebur128_version.tar.gz"
     )
     'libcdio' = @(
-      "https://github.com/libcdio/libcdio/releases/download/$libcdio_version/libcdio-$libcdio_version.tar.bz2"
+      "https://github.com/libcdio/libcdio-C/releases/download/$libcdio_version/libcdio-$libcdio_version.tar.bz2",
+      "https://ftp.gnu.org/gnu/libcdio/libcdio-$libcdio_version.tar.bz2",
+      "$packages_server/libcdio-$libcdio_version.tar.bz2"
     )
     'chromaprint' = @(
       "https://github.com/acoustid/chromaprint/releases/download/v$chromaprint_version/chromaprint-$chromaprint_version.tar.gz",
@@ -3022,6 +3028,41 @@ function ExtractPackage {
   }
   else {
     throw "Unknown extension for package $package_file"
+  }
+}
+
+function ApplyPatch {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory=$true)]
+    [string]$patch_file,
+
+    [Parameter(Mandatory=$false)]
+    [int]$strip = 1
+  )
+  $patch_file_path = Join-Path $patch_path $patch_file
+  if (-not (Test-Path $patch_file_path)) {
+    throw "Patch file $patch_file_path does not exist"
+  }
+  # Output on stderr from patch must not be turned into a terminating error.
+  $ErrorActionPreference = "Continue"
+  # If the patch can be reversed cleanly, it is already applied.
+  & patch "-p$strip" -R -f -s --dry-run -i $patch_file_path 2>&1 | Out-Null
+  if ($LASTEXITCODE -eq 0) {
+    Write-Host "Patch $patch_file is already applied" -ForegroundColor Cyan
+    return
+  }
+  # Check that all hunks apply before touching any files.
+  $output = & patch "-p$strip" -N --dry-run -i $patch_file_path 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host $output
+    throw "Patch $patch_file does not apply cleanly"
+  }
+  Write-Host "Applying patch $patch_file" -ForegroundColor Cyan
+  $output = & patch "-p$strip" -N -i $patch_file_path 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host $output
+    throw "Failed to apply patch $patch_file"
   }
 }
 
@@ -4505,8 +4546,8 @@ function Build-Lame {
     ExtractPackage "lame-$lame_version.tar.gz"
     Push-Location "lame-$lame_version"
     try {
-      & patch -p1 -N -i "$patch_path/lame-msvc.patch"
-      & nmake -f Makefile.MSVC MSVCVER=${lame_msvcver} @lame_make_args libmp3lame.dll
+      ApplyPatch "lame-msvc.patch"
+      & nmake -f Makefile.MSVC TARGET_ARCH=${lame_target_arch} @lame_make_args libmp3lame.dll
       if ($LASTEXITCODE -ne 0) { throw "nmake build failed" }
       New-Item -Path "$prefix_path/include/lame" -ItemType Directory -Force
       Copy-Item "include/lame.h" "$prefix_path/include/lame/" -Force
@@ -4810,7 +4851,8 @@ function Build-LibCdio {
     ExtractPackage "libcdio-$libcdio_version.tar.bz2"
     Push-Location "libcdio-$libcdio_version"
     try {
-      & patch -p1 -N -i $patch_path/libcdio-cmake.patch
+      ApplyPatch "libcdio-cmake.patch"
+      ApplyPatch "libcdio-discmode.patch"
       CMakeBuild
     }
     finally {
@@ -5234,7 +5276,6 @@ function Build-QtBase {
       DownloadPackage -package_name "qtbase"
       ExtractPackage "qtbase-everywhere-src-$qt_version.tar.xz"
       Push-Location "qtbase-everywhere-src-$qt_version"
-      & patch -p1 -N -i "$patch_path/qtbase-qcryptographichash.patch"
     }
     try {
       CMakeBuild -additional_args (@(
@@ -5249,6 +5290,7 @@ function Build-QtBase {
           "-DFEATURE_system_freetype=ON",
           "-DFEATURE_system_harfbuzz=ON",
           "-DFEATURE_system_sqlite=ON",
+          "-DFEATURE_direct2d1_1=OFF",
           "-DICU_ROOT=$prefix_path"
         ) + $qtbase_arch_args)
     }
